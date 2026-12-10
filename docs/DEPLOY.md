@@ -2,75 +2,107 @@
 
 ```mermaid
 flowchart LR
-    A[1. Spreadsheet] --> B[2. Service account]
-    B --> C[3. Access keys]
-    C --> D[4. Cloud Run]
-    D --> E[5. Connect ChatGPT / Claude]
+    A[1. Spreadsheet] --> B[2. Google Cloud project]
+    B --> C[3. Service account]
+    C --> D[4. Google Sign-In client]
+    D --> E[5. Cloud Run]
+    E --> F[6. Connect ChatGPT / Claude]
 ```
 
 ## 1. Create the spreadsheet
 
 1. Create a new Google Sheet and rename the first tab to `Schedule`.
 2. Copy the ID from the URL: `docs.google.com/spreadsheets/d/<SPREADSHEET_ID>/edit`.
-3. You don't need to add headers: the server writes them on first use.
+3. No need to add headers: the server writes them on first use.
 
-## 2. Create a Google service account
+## 2. Google Cloud project
 
-1. In Google Cloud Console, create (or pick) a project and enable the **Google Sheets API**.
-2. Go to *IAM & Admin → Service Accounts → Create*. No roles needed.
-3. Share the spreadsheet with the service account email (`...@...iam.gserviceaccount.com`) as **Editor**.
+Create (or pick) a project and enable the **Google Sheets API** and **Cloud Run API**.
 
-On Cloud Run you can run the service *as* this account and skip key files entirely (recommended). For other hosts, create a JSON key and pass it base64-encoded in `GOOGLE_SERVICE_ACCOUNT_JSON`.
+## 3. Service account (spreadsheet access)
 
-## 3. Generate access keys
+1. *IAM & Admin → Service Accounts → Create*. No roles needed.
+2. Share the spreadsheet with the service account email (`...@...iam.gserviceaccount.com`) as **Editor**.
 
-One key per person:
+On Cloud Run the service runs *as* this account, so no key file is needed.
 
-```bash
-openssl rand -hex 32   # owner
-openssl rand -hex 32   # leonardo
+## 4. Google Sign-In client (user login)
+
+1. *APIs & Services → OAuth consent screen*: user type **External**, app name "Studio Schedule", scopes `openid` and `email`.
+2. Keep the app in **Testing** mode and add the allowed people as **test users**. This is a second gate on top of `ALLOWED_EMAILS`.
+3. *Credentials → Create credentials → OAuth client ID → Web application*.
+4. Authorized redirect URI: `https://<service-url>/oauth/google/callback`. You'll know the service URL after the first deploy; deploy once, then come back and add it.
+5. Copy the client ID and client secret.
+
+```mermaid
+flowchart LR
+    subgraph G1["Gate 1: Google"]
+        T[Test users on the consent screen]
+    end
+    subgraph G2["Gate 2: this server"]
+        A[ALLOWED_EMAILS]
+    end
+    U[Person signs in] --> T --> A --> OK[Access to the schedule]
 ```
 
-`ACCESS_KEYS=owner:<key1>,leonardo:<key2>`
+## 5. Deploy to Cloud Run
 
-## 4. Deploy to Cloud Run
+Store secrets in Secret Manager:
+
+```bash
+openssl rand -hex 32 | gcloud secrets create studio-auth-secret --data-file=-
+printf '%s' '<GOOGLE_CLIENT_SECRET>' | gcloud secrets create studio-google-client-secret --data-file=-
+```
+
+Deploy:
 
 ```bash
 gcloud run deploy studio-schedule-mcp \
   --source . \
   --region southamerica-east1 \
   --allow-unauthenticated \
+  --max-instances 1 \
   --service-account <SERVICE_ACCOUNT_EMAIL> \
-  --set-env-vars SPREADSHEET_ID=<ID>,SHEET_TAB=Schedule,DEFAULT_PROFESSIONAL=Owner \
-  --set-secrets ACCESS_KEYS=studio-access-keys:latest
+  --set-env-vars NODE_ENV=production,PUBLIC_URL=https://<service-url>,SPREADSHEET_ID=<ID>,SHEET_TAB=Schedule,GOOGLE_CLIENT_ID=<CLIENT_ID>,ALLOWED_EMAILS=owner@example.com;dev@example.com,DEFAULT_PROFESSIONAL=Owner \
+  --set-secrets AUTH_SECRET=studio-auth-secret:latest,GOOGLE_CLIENT_SECRET=studio-google-client-secret:latest
 ```
 
-- `--allow-unauthenticated` is needed because ChatGPT can't send Google IAM tokens; the app enforces its own keys.
-- Store `ACCESS_KEYS` in Secret Manager (`studio-access-keys`) instead of plain env vars.
-- Check it's alive: `curl https://<service-url>/health`.
+- `ALLOWED_EMAILS` accepts `,` or `;` as separator; use `;` inside the `gcloud` flag, since `gcloud` itself splits on commas.
+- `--allow-unauthenticated` is required because ChatGPT and Claude can't send Google IAM tokens; the app enforces its own OAuth.
+- `--max-instances 1` keeps single-use authorization codes reliable (see README roadmap).
+- Check it's alive: `curl https://<service-url>/health` and `curl https://<service-url>/.well-known/oauth-authorization-server`.
 
 Any Docker host (Render, Railway, Fly.io) also works with the included `Dockerfile`.
 
-## 5. Connect the AI clients
+## 6. Connect the AI clients
 
-### ChatGPT (web, Plus/Pro or higher)
+### ChatGPT (web)
 
 1. *Settings → Apps → Advanced settings →* turn on **Developer mode**.
-2. Go to *Plugins → + → Add custom MCP server*.
-3. URL: `https://<service-url>/mcp/<owner-key>` · Authentication: **No authentication** (the key in the URL is the credential).
-4. In a chat, type `@` and pick the app.
+2. *Plugins → + → Add custom MCP server*.
+3. URL: `https://<service-url>/mcp` · Authentication: **OAuth**.
+4. ChatGPT opens the Google login. Sign in with an allowed account.
+5. In a chat, type `@` and pick the app.
 
 > Write actions on Plus/Pro may vary by plan and rollout. Test `create_appointment` right after connecting.
 
 ### Claude
 
-- **claude.ai / mobile:** *Settings → Connectors → Add custom connector* with `https://<service-url>/mcp/<leonardo-key>`.
+- **claude.ai / mobile:** *Settings → Connectors → Add custom connector* with `https://<service-url>/mcp`, then *Connect* and sign in with Google.
 - **Claude Code:**
 
 ```bash
-claude mcp add --transport http studio-schedule https://<service-url>/mcp \
-  --header "Authorization: Bearer <leonardo-key>"
+claude mcp add --transport http studio-schedule https://<service-url>/mcp
+# then run /mcp inside Claude Code and choose "Authenticate"
 ```
+
+## Managing access
+
+| Task | How |
+|---|---|
+| Give someone access | Add their email to `ALLOWED_EMAILS` (and as a test user on the consent screen), then deploy |
+| Remove someone | Remove their email and deploy the new revision; their token stops working on the next request |
+| Sign everyone out | Add a new version of `studio-auth-secret` and redeploy |
 
 ## Back-filling existing appointments
 

@@ -1,40 +1,23 @@
-// HTTP entry point: receives MCP calls from ChatGPT/Claude and only lets key holders through.
+// HTTP entry point: OAuth (Google Sign-In) + the MCP endpoint, protected by Bearer tokens.
 import express from "express";
-import { timingSafeEqual } from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
+import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
+import { createAuth, fakeIdentity, googleIdentity } from "./auth.js";
 import { createMcpServer } from "./mcp.js";
 import { createMemoryStore, createSheetsStore } from "./store.js";
 
 const env = process.env;
-const MIN_KEY_LENGTH = 32;
 
-// ACCESS_KEYS="owner:long-random-key-1,leonardo:long-random-key-2"
-const keys = (env.ACCESS_KEYS || "")
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean)
-  .map((s) => {
-    const [user, ...rest] = s.split(":");
-    return { user: user.trim(), key: rest.join(":").trim() };
-  })
-  .filter((k) => k.user && k.key.length >= MIN_KEY_LENGTH);
-
-if (!keys.length) {
-  console.error(`ACCESS_KEYS is empty or keys are too short (min ${MIN_KEY_LENGTH} chars). Exiting.`);
-  process.exit(1);
-}
-
-/** Constant-time lookup of the user that owns a key. */
-function userForKey(candidate) {
-  if (!candidate) return null;
-  const b = Buffer.from(candidate);
-  for (const k of keys) {
-    const a = Buffer.from(k.key);
-    if (a.length === b.length && timingSafeEqual(a, b)) return k.user;
+function required(name) {
+  if (!env[name]) {
+    console.error(`Missing required env var ${name}. See .env.example.`);
+    process.exit(1);
   }
-  return null;
+  return env[name];
 }
 
+// ---------- Storage ----------
 function readCredentials() {
   const raw = env.GOOGLE_SERVICE_ACCOUNT_JSON;
   if (!raw) return undefined;
@@ -42,19 +25,35 @@ function readCredentials() {
   return JSON.parse(json);
 }
 
-if (env.STORE !== "memory" && !env.SPREADSHEET_ID) {
-  console.error("Set SPREADSHEET_ID (or STORE=memory for local testing).");
-  process.exit(1);
-}
-
 const store =
   env.STORE === "memory"
     ? createMemoryStore()
     : createSheetsStore({
-        spreadsheetId: env.SPREADSHEET_ID,
+        spreadsheetId: required("SPREADSHEET_ID"),
         tab: env.SHEET_TAB || "Schedule",
         credentials: readCredentials(),
       });
+
+// ---------- Auth ----------
+const publicUrl = new URL(required("PUBLIC_URL"));
+
+let identity;
+if (env.TEST_LOGIN_EMAIL) {
+  if (env.NODE_ENV === "production") {
+    console.error("TEST_LOGIN_EMAIL is for automated tests only and cannot be used in production.");
+    process.exit(1);
+  }
+  identity = fakeIdentity({ email: env.TEST_LOGIN_EMAIL });
+} else {
+  identity = googleIdentity({ clientId: required("GOOGLE_CLIENT_ID"), clientSecret: required("GOOGLE_CLIENT_SECRET") });
+}
+
+const { provider, googleCallback, mcpUrl } = createAuth({
+  secret: required("AUTH_SECRET"),
+  publicUrl,
+  allowedEmails: required("ALLOWED_EMAILS").split(/[,;]/), // ";" also accepted (handy with gcloud flags)
+  identity,
+});
 
 const config = {
   tz: env.STUDIO_TZ || "America/Fortaleza",
@@ -64,41 +63,33 @@ const config = {
   defaultProfessional: env.DEFAULT_PROFESSIONAL || "Owner",
 };
 
-// Basic brute-force protection: 10 failed attempts per IP locks it out for 15 minutes.
-const WINDOW_MS = 15 * 60 * 1000;
-const failures = new Map();
-const isBlocked = (ip) => {
-  const f = failures.get(ip);
-  return f && f.count >= 10 && Date.now() - f.since < WINDOW_MS;
-};
-const recordFailure = (ip) => {
-  const f = failures.get(ip);
-  if (!f || Date.now() - f.since > WINDOW_MS) failures.set(ip, { count: 1, since: Date.now() });
-  else f.count++;
-};
-
+// ---------- HTTP ----------
 const app = express();
-app.set("trust proxy", true);
-app.use(express.json({ limit: "1mb" }));
+// Number of reverse proxies in front of the app (Cloud Run = 1); used for per-IP rate limiting.
+app.set("trust proxy", Number(env.TRUST_PROXY_HOPS ?? 1));
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
-// The key can come in the path (/mcp/<key>, for ChatGPT) or as "Authorization: Bearer <key>" (Claude Code, etc.).
-async function handleMcp(req, res) {
-  const ip = req.ip;
-  if (isBlocked(ip)) return res.status(429).json({ error: "Too many attempts, try again later." });
+// Standard OAuth endpoints: discovery metadata, /register, /authorize, /token (rate limited by the SDK).
+app.use(
+  mcpAuthRouter({
+    provider,
+    issuerUrl: publicUrl,
+    resourceServerUrl: mcpUrl,
+    resourceName: "Studio Schedule",
+    scopesSupported: [],
+  })
+);
+app.get("/oauth/google/callback", googleCallback);
 
-  const bearer = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-  const user = userForKey(req.params.key || bearer);
-  if (!user) {
-    recordFailure(ip);
-    return res.status(401).json({ error: "Unauthorized" });
-  }
+const requireAuth = requireBearerAuth({
+  verifier: provider,
+  resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
+  expectedResource: mcpUrl,
+});
 
-  if (req.method !== "POST") {
-    return res.status(405).set("Allow", "POST").json({ error: "Method not allowed" });
-  }
-
+app.post("/mcp", requireAuth, express.json({ limit: "1mb" }), async (req, res) => {
+  const user = req.auth.extra.email;
   try {
     // Stateless mode: a fresh server + transport per request, no session to keep.
     const server = createMcpServer({ store, user, config });
@@ -115,10 +106,8 @@ async function handleMcp(req, res) {
     console.error("MCP error:", e.message);
     if (!res.headersSent) res.status(500).json({ error: "Internal error" });
   }
-}
-
-app.all("/mcp/:key", handleMcp);
-app.all("/mcp", handleMcp);
+});
+app.all("/mcp", (_req, res) => res.status(405).set("Allow", "POST").json({ error: "Method not allowed" }));
 
 const port = Number(env.PORT || 8080);
-app.listen(port, () => console.log(`studio-schedule-mcp listening on port ${port} (${keys.length} user(s))`));
+app.listen(port, () => console.log(`studio-schedule-mcp listening on port ${port} (${publicUrl.href})`));
