@@ -1,27 +1,33 @@
 // OAuth 2.1 authorization server for MCP clients, delegating identity to Google Sign-In.
 //
-// Fully stateless (fits scale-to-zero hosting): client registrations, authorization codes,
-// access tokens and refresh tokens are all signed JWTs. Only emails in the allowlist get in.
+// Client registrations, authorization codes, access tokens and refresh tokens are all signed JWTs,
+// so nothing is stored per token (fits scale-to-zero hosting). The few facts a JWT cannot carry
+// (a code was already used, a login was revoked) live in a small AuthStateStore (authState.js)
+// that survives restarts. Only emails in the allowlist get in.
+//
+// Every login gets a grant id ("gid"), copied into all access and refresh tokens that come from it,
+// including refreshed ones. Revoking that grant signs out that one device/app.
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import { OAuth2Client } from "google-auth-library";
 import { InvalidGrantError, InvalidTokenError, InvalidRequestError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { createMemoryAuthStateStore } from "./authState.js";
 
 const ACCESS_TTL = 60 * 60; // 1 hour
 const REFRESH_TTL = 30 * 24 * 60 * 60; // 30 days
 const CODE_TTL = 5 * 60; // 5 minutes
 const LOGIN_TTL = 10 * 60; // 10 minutes to finish the Google login
+export const TTL = { ACCESS_TTL, REFRESH_TTL, CODE_TTL, LOGIN_TTL };
 
 const sha256 = (s) => createHash("sha256").update(s).digest("base64url");
 
-export function createAuth({ secret, publicUrl, allowedEmails, identity }) {
+export function createAuth({ secret, publicUrl, allowedEmails, identity, state = createMemoryAuthStateStore() }) {
   if (!secret || secret.length < 32) throw new Error("AUTH_SECRET must have at least 32 characters");
   const key = new TextEncoder().encode(secret);
   const issuer = publicUrl.href;
   const mcpUrl = new URL("/mcp", publicUrl).href;
   const callbackUrl = new URL("/oauth/google/callback", publicUrl).href;
   const allowed = new Set(allowedEmails.map((e) => e.trim().toLowerCase()).filter(Boolean));
-  const usedCodes = new Map(); // best-effort single-use codes (per instance)
 
   const sign = (payload, ttl) =>
     new SignJWT(payload).setProtectedHeader({ alg: "HS256" }).setIssuer(issuer).setIssuedAt().setExpirationTime(`${ttl}s`).sign(key);
@@ -38,10 +44,29 @@ export function createAuth({ secret, publicUrl, allowedEmails, identity }) {
 
   const isAllowed = (email) => allowed.has((email || "").toLowerCase());
 
-  async function issueTokens({ email, cid }) {
-    const access_token = await sign({ typ: "access", sub: email, cid, aud: mcpUrl }, ACCESS_TTL);
-    const refresh_token = await sign({ typ: "refresh", sub: email, cid, jti: randomUUID() }, REFRESH_TTL);
+  async function issueTokens({ email, cid, gid }) {
+    const access_token = await sign({ typ: "access", sub: email, cid, gid, aud: mcpUrl }, ACCESS_TTL);
+    const refresh_token = await sign({ typ: "refresh", sub: email, cid, gid, jti: randomUUID() }, REFRESH_TTL);
     return { access_token, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token };
+  }
+
+  // Tokens made before this change have no gid; their own jti is the closest thing to one.
+  const grantOf = (t) => t.gid ?? t.jti;
+
+  /**
+   * True when the token's login was revoked, or the user was signed out after it was issued.
+   * A "user" record signs out every token issued at or before that second (scripts/revoke.js).
+   */
+  async function isRevoked(t) {
+    const gid = grantOf(t);
+    if (gid && (await state.get("grant", gid))) return true;
+    const cutoff = await state.get("user", t.sub);
+    return Boolean(cutoff && t.iat <= cutoff.createdAt);
+  }
+
+  /** Revoke one login (device/app). The record lives until the last token it could affect expires. */
+  async function revokeGrant(gid) {
+    await state.put({ kind: "grant", key: gid, expiresAt: Math.floor(Date.now() / 1000) + REFRESH_TTL });
   }
 
   // Client registration (RFC 7591) without a database: the client_id is a signed JWT carrying
@@ -102,25 +127,46 @@ export function createAuth({ secret, publicUrl, allowedEmails, identity }) {
       const c = await verify(code, "code");
       if (!c || c.cid !== sha256(client.client_id)) throw new InvalidGrantError("Invalid authorization code");
       if (redirectUri && redirectUri !== c.redirect_uri) throw new InvalidGrantError("redirect_uri mismatch");
-      if (usedCodes.has(c.jti)) throw new InvalidGrantError("Authorization code already used");
-      usedCodes.set(c.jti, c.exp);
-      for (const [jti, exp] of usedCodes) if (exp * 1000 < Date.now()) usedCodes.delete(jti);
+      // Single use, even across restarts: the first exchange records the code's jti.
+      const first = await state.addIfAbsent({ kind: "code", key: c.jti, expiresAt: c.exp });
+      if (!first) throw new InvalidGrantError("Authorization code already used");
       if (!isAllowed(c.sub)) throw new InvalidGrantError("User is not allowed");
-      return issueTokens({ email: c.sub, cid: c.cid });
+      if (await isRevoked({ sub: c.sub, iat: c.iat })) throw new InvalidGrantError("User was signed out"); // no grant yet
+      const gid = randomUUID();
+      console.log(`Tokens issued: ${c.sub} grant=${gid}`);
+      return issueTokens({ email: c.sub, cid: c.cid, gid });
     },
 
-    // Refresh re-checks the allowlist, so removing an email cuts access within one hour.
+    // Refresh re-checks the allowlist and the revocation list.
     async exchangeRefreshToken(client, refreshToken) {
       const r = await verify(refreshToken, "refresh");
       if (!r || r.cid !== sha256(client.client_id)) throw new InvalidGrantError("Invalid refresh token");
       if (!isAllowed(r.sub)) throw new InvalidGrantError("User is not allowed");
-      return issueTokens({ email: r.sub, cid: r.cid });
+      if (await isRevoked(r)) throw new InvalidGrantError("Refresh token was revoked");
+      return issueTokens({ email: r.sub, cid: r.cid, gid: grantOf(r) });
+    },
+
+    // Token revocation (RFC 7009), served at /revoke: a client can sign out its own login.
+    // Revoking either token of a login revokes the whole grant (access + refresh tokens).
+    // Unknown, expired or other clients' tokens are ignored and still answer 200, so the endpoint
+    // can't be used to probe which tokens are valid.
+    async revokeToken(client, { token, token_type_hint }) {
+      const order = token_type_hint === "access_token" ? ["access", "refresh"] : ["refresh", "access"];
+      for (const typ of order) {
+        const t = await verify(token, typ);
+        if (!t) continue;
+        if (t.cid !== sha256(client.client_id)) return;
+        const gid = grantOf(t);
+        if (gid) await revokeGrant(gid);
+        return;
+      }
     },
 
     async verifyAccessToken(token) {
       const a = await verify(token, "access");
       if (!a || a.aud !== mcpUrl) throw new InvalidTokenError("Invalid access token");
       if (!isAllowed(a.sub)) throw new InvalidTokenError("User is not allowed");
+      if (await isRevoked(a)) throw new InvalidTokenError("Access token was revoked");
       return {
         token,
         clientId: a.cid,

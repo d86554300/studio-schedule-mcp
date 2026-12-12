@@ -69,7 +69,8 @@ gcloud run deploy studio-schedule-mcp \
 
 - `ALLOWED_EMAILS` accepts `,` or `;` as separator; use `;` inside the `gcloud` flag, since `gcloud` itself splits on commas.
 - `--allow-unauthenticated` is required because ChatGPT and Claude can't send Google IAM tokens; the app enforces its own OAuth.
-- `--max-instances 1` keeps single-use authorization codes reliable (see README roadmap).
+- `--max-instances 1` keeps single-use authorization codes reliable: the hidden `_auth` tab survives restarts, but Google Sheets has no transactions, so two instances could both accept the same code in the same instant (see README roadmap).
+- On first sign-in the server adds a hidden `_auth` tab to the spreadsheet for used login codes and revocations. The service account already has Editor access, so there is nothing to set up. Don't edit or delete it unless you mean to sign someone out (see below).
 - Check it's alive: `curl https://<service-url>/health` and `curl https://<service-url>/.well-known/oauth-authorization-server`.
 
 Any Docker host (Render, Railway, Fly.io) also works with the included `Dockerfile`.
@@ -102,7 +103,21 @@ claude mcp add --transport http studio-schedule https://<service-url>/mcp
 |---|---|
 | Give someone access | Add their email to `ALLOWED_EMAILS` (and as a test user on the consent screen), then deploy |
 | Remove someone | Remove their email and deploy the new revision; their token stops working on the next request |
+| Sign someone out now (lost phone, leaked token) | `npm run revoke -- --user <email>` (see below). Takes effect within 30 seconds, no deploy. They can sign in again; also remove the email to block them for good |
+| Sign out one login only | `npm run revoke -- --grant <id>`, with the grant id from the `Tokens issued: <email> grant=<id>` line in the Cloud Run logs |
 | Sign everyone out | Add a new version of `studio-auth-secret` and redeploy |
+
+### Running the revoke script
+
+Run it from your computer, with the same spreadsheet the service uses:
+
+```bash
+gcloud auth application-default login --scopes=https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/spreadsheets
+gcloud auth application-default set-quota-project <PROJECT_ID>
+SPREADSHEET_ID=<ID> npm run revoke -- --user someone@example.com
+```
+
+Your own Google account needs edit access to the spreadsheet (as the owner, it has). No script at hand? Add a row to the hidden `_auth` tab by hand: `user` | `someone@example.com` | the current time in ISO format (e.g. `2026-12-12T18:00:00Z`) | empty.
 
 ## Back-filling existing appointments
 
