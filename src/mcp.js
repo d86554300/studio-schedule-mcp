@@ -1,6 +1,7 @@
 // MCP server definition and scheduling tools.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { lockFor } from "./lock.js";
 import { findConflicts, freeSlots, localNow, newId, summarize, toMinutes, toTime } from "./schedule.js";
 
 const DATE = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
@@ -10,7 +11,9 @@ const DURATION = z.number().int().min(15).max(600);
 const ok = (text) => ({ content: [{ type: "text", text }] });
 const fail = (text) => ({ content: [{ type: "text", text }], isError: true });
 
-export function createMcpServer({ store, user, config }) {
+// `lock` serializes writes per date so that "read, check for conflicts, write" happens as one step.
+// It defaults to one lock shared by everything that uses the same store; tests can inject another.
+export function createMcpServer({ store, user, config, lock = lockFor(store) }) {
   const { tz, opening, closing, step, defaultProfessional } = config;
   const server = new McpServer({ name: "studio-schedule", version: "1.0.0" });
   const pro = (p) => (p && p.trim()) || defaultProfessional;
@@ -100,30 +103,34 @@ export function createMcpServer({ store, user, config }) {
       const end = start + (a.duration_min ?? 60);
       if (end > 24 * 60) return fail("The appointment would end after midnight.");
       const p = pro(a.professional);
-      const list = await store.list();
-      const clash = findConflicts(list, { date: a.date, start, end, professional: p });
-      if (clash.length) {
-        return fail(`Time conflict with:\n${clash.map(summarize).join("\n")}\nNothing was saved.`);
-      }
-      const appt = {
-        id: newId(),
-        date: a.date,
-        start_time: a.start_time,
-        end_time: toTime(end),
-        client: a.client.trim(),
-        phone: a.phone ?? "",
-        service: a.service.trim(),
-        professional: p,
-        price: a.price != null ? String(a.price) : "",
-        status: a.status ?? "confirmed",
-        notes: a.notes ?? "",
-        created_by: user,
-        created_at: localNow(tz),
-        updated_by: "",
-        updated_at: "",
-      };
-      await store.insert(appt);
-      return ok(`Appointment created:\n${summarize(appt)}`);
+      // Hold the date's lock from the read to the write, so a parallel booking for the same day
+      // waits and then sees this one.
+      return lock.run([a.date], async () => {
+        const list = await store.list();
+        const clash = findConflicts(list, { date: a.date, start, end, professional: p });
+        if (clash.length) {
+          return fail(`Time conflict with:\n${clash.map(summarize).join("\n")}\nNothing was saved.`);
+        }
+        const appt = {
+          id: newId(),
+          date: a.date,
+          start_time: a.start_time,
+          end_time: toTime(end),
+          client: a.client.trim(),
+          phone: a.phone ?? "",
+          service: a.service.trim(),
+          professional: p,
+          price: a.price != null ? String(a.price) : "",
+          status: a.status ?? "confirmed",
+          notes: a.notes ?? "",
+          created_by: user,
+          created_at: localNow(tz),
+          updated_by: "",
+          updated_at: "",
+        };
+        await store.insert(appt);
+        return ok(`Appointment created:\n${summarize(appt)}`);
+      });
     }
   );
 
@@ -141,25 +148,36 @@ export function createMcpServer({ store, user, config }) {
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ id, new_date, new_time, duration_min }) => {
-      const list = await store.list();
-      const current = list.find((a) => a.id === id);
-      if (!current) return fail(`Appointment ${id} not found.`);
-      if (current.status === "cancelled") return fail("This appointment is cancelled.");
-      const date = new_date ?? current.date;
-      const start = toMinutes(new_time ?? current.start_time);
-      const duration = duration_min ?? toMinutes(current.end_time) - toMinutes(current.start_time);
-      const clash = findConflicts(list, {
-        date, start, end: start + duration, professional: current.professional, ignoreId: id,
+      // First read only finds the current date, so we know which dates to lock.
+      const before = (await store.list()).find((a) => a.id === id);
+      if (!before) return fail(`Appointment ${id} not found.`);
+      const date = new_date ?? before.date;
+
+      // Lock the old date (the slot being freed) and the new date (the slot being taken).
+      return lock.run([before.date, date], async () => {
+        // Read again inside the lock: the data may have changed while we waited.
+        const list = await store.list();
+        const current = list.find((a) => a.id === id);
+        if (!current) return fail(`Appointment ${id} not found.`);
+        if (current.date !== before.date) {
+          return fail("This appointment was changed by someone else at the same time. Please try again.");
+        }
+        if (current.status === "cancelled") return fail("This appointment is cancelled.");
+        const start = toMinutes(new_time ?? current.start_time);
+        const duration = duration_min ?? toMinutes(current.end_time) - toMinutes(current.start_time);
+        const clash = findConflicts(list, {
+          date, start, end: start + duration, professional: current.professional, ignoreId: id,
+        });
+        if (clash.length) return fail(`Time conflict with:\n${clash.map(summarize).join("\n")}`);
+        const updated = await store.update(id, {
+          date,
+          start_time: toTime(start),
+          end_time: toTime(start + duration),
+          updated_by: user,
+          updated_at: localNow(tz),
+        });
+        return ok(`Rescheduled:\n${summarize(updated)}`);
       });
-      if (clash.length) return fail(`Time conflict with:\n${clash.map(summarize).join("\n")}`);
-      const updated = await store.update(id, {
-        date,
-        start_time: toTime(start),
-        end_time: toTime(start + duration),
-        updated_by: user,
-        updated_at: localNow(tz),
-      });
-      return ok(`Rescheduled:\n${summarize(updated)}`);
     }
   );
 

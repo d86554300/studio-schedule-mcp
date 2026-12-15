@@ -208,7 +208,7 @@ The free tier is counted per billing account, so other projects on the same acco
 
 ## Known limitations & roadmap
 
-- [ ] Two simultaneous bookings for the same slot could both pass the check (acceptable at this volume; fix with a lock or a real DB).
+- [x] Two simultaneous bookings for the same slot could both pass the check. Fixed with an in-process lock per date (`src/lock.js`). It only holds within one instance: running more than one (`--max-instances` above 1) would need a shared lock or a database transaction.
 - [ ] Single-use codes are tracked in memory per instance; run one instance (`--max-instances 1`) or move to a shared store.
 - [ ] No token revocation endpoint (removing the email from the allowlist covers the MVP).
 - [ ] Every call reads the whole sheet; fine for thousands of rows, not for years of history.
