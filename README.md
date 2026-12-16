@@ -91,13 +91,14 @@ sequenceDiagram
     end
 ```
 
-**Stateless by design.** There is no database for auth: client registrations, authorization codes and tokens are all signed JWTs (HS256, `AUTH_SECRET`). This fits scale-to-zero hosting like Cloud Run, where memory is lost between requests.
+**Stateless tokens, tiny persistent state.** Client registrations, authorization codes and tokens are all signed JWTs (HS256, `AUTH_SECRET`), so nothing is stored per token. This fits scale-to-zero hosting like Cloud Run, where memory is lost between requests. The few facts a JWT can't carry live in a hidden `_auth` tab of the same spreadsheet: authorization codes already used, revoked logins and per-user sign-outs. It survives restarts and deploys, costs nothing, and needs no new cloud service.
 
 | Concern | How it is handled |
 |---|---|
 | Who can get in | Google-verified email must be in `ALLOWED_EMAILS` (plus test users on the Google consent screen, see [DEPLOY](docs/DEPLOY.md)) |
 | Removing someone | Delete the email and redeploy: the allowlist is checked on every request, so existing tokens stop working at once |
-| Stolen code | PKCE (S256) required; codes are short-lived (5 min) and single-use |
+| Lost device or leaked token | `npm run revoke -- --user <email>` signs that person out everywhere within 30 s, no redeploy. Clients can also sign out a single login at `/revoke` (RFC 7009) |
+| Stolen code | PKCE (S256) required; codes are short-lived (5 min) and single-use, even across restarts |
 | Token reuse across apps | Tokens are bound to the client that requested them and to the `/mcp` audience |
 | Brute force | Auth endpoints are rate-limited (MCP SDK) |
 | Accountability | Every row records `created_by` / `updated_by` with the user's email |
@@ -106,6 +107,7 @@ sequenceDiagram
 ## Data and privacy
 
 - The spreadsheet holds client names and phone numbers. It is private and shared only with the service account and the owner.
+- The hidden `_auth` tab holds only login ids, the emails of signed-out users and timestamps, never a token.
 - The server logs who called which tool and when (`user`, `method`, `tool`), never client data.
 - No secrets live in the repository: real values go in environment variables and Google Secret Manager. `.env.example` lists the names only.
 
@@ -116,6 +118,7 @@ sequenceDiagram
 | **Google Sheets as database** | The owner can open, filter and fix data herself. Zero cost, zero migration for an MVP. |
 | **Google Sign-In instead of API keys** | No secrets in URLs, per-person access, revocable by editing one variable. |
 | **Stateless Streamable HTTP + JWTs** | No session or token storage; scales to zero on Cloud Run. |
+| **Auth state in a hidden sheet tab** | Used codes and revocations must survive restarts. A tab in the existing sheet is free and needs no new setup; Firestore would be the next step for more than one instance (see `src/authState.js`). |
 | **Business rules in `schedule.js`** | Pure functions, easy to unit-test, independent of storage. |
 | **Pluggable store & identity** | In-memory store and fake Google login for tests; Sheets and real Google in production. |
 | **Soft cancel** | Cancelled rows stay as history for no-show and cancellation metrics. |
@@ -125,13 +128,16 @@ sequenceDiagram
 ```text
 src/
   server.js     HTTP entry point: OAuth routes + protected /mcp endpoint
-  auth.js       OAuth provider: Google Sign-In, allowlist, stateless JWTs
+  auth.js       OAuth provider: Google Sign-In, allowlist, JWTs, revocation
+  authState.js  Used codes and revoked logins: Sheets tab, file (local) or memory (tests)
   mcp.js        MCP server and tool definitions (zod schemas)
   schedule.js   Scheduling rules: conflicts, free slots
   store.js      Google Sheets and in-memory storage
 test/
   schedule.test.js   Unit tests for the rules
-  server.test.js     End-to-end: full OAuth flow + tool calls with a real MCP client
+  authState.test.js  Same contract tests for every auth state backend
+  server.test.js     End-to-end: full OAuth flow, tool calls, restart and revocation
+scripts/revoke.js    Admin tool: sign a user or one login out
 docs/DEPLOY.md       Step-by-step deploy and client setup
 ```
 
@@ -164,6 +170,8 @@ All settings are environment variables. See [`.env.example`](.env.example) for t
 | `AUTH_SECRET` | yes (secret) | | JWT signing key, at least 32 characters. Changing it signs everyone out |
 | `SPREADSHEET_ID` | yes | | ID of the Google Sheet |
 | `SHEET_TAB` | no | `Schedule` | Tab name inside the spreadsheet |
+| `AUTH_SHEET_TAB` | no | `_auth` | Hidden tab for used login codes and revocations, created on first use |
+| `AUTH_STATE_FILE` | no | | Local development only: keep auth state in this file instead of the sheet |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | no (secret) | | Service account key, raw or base64. Leave empty on Cloud Run |
 | `STUDIO_TZ` | no | `America/Fortaleza` | Studio time zone |
 | `OPENING_TIME` / `CLOSING_TIME` | no | `08:00` / `20:00` | Business hours used for free slots |
@@ -209,8 +217,9 @@ The free tier is counted per billing account, so other projects on the same acco
 ## Known limitations & roadmap
 
 - [ ] Two simultaneous bookings for the same slot could both pass the check (acceptable at this volume; fix with a lock or a real DB).
-- [ ] Single-use codes are tracked in memory per instance; run one instance (`--max-instances 1`) or move to a shared store.
-- [ ] No token revocation endpoint (removing the email from the allowlist covers the MVP).
+- [x] Single-use codes and revocations persist across restarts (hidden `_auth` tab).
+- [x] Token revocation: `/revoke` endpoint and `npm run revoke`.
+- [ ] Google Sheets has no transactions, so the code check is only atomic inside one instance: keep `--max-instances 1`, or move auth state to Firestore before scaling out.
 - [ ] Every call reads the whole sheet; fine for thousands of rows, not for years of history.
 - [ ] ChatGPT write actions depend on the user's plan and feature rollout; Claude works today.
 - [ ] Service catalog with default durations and prices.

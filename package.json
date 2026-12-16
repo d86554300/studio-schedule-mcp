@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "STORE=memory PUBLIC_URL=http://localhost:8080 ALLOWED_EMAILS=dev@example.com TEST_LOGIN_EMAIL=dev@example.com AUTH_SECRET=local-dev-secret-change-me-0000000000 node src/server.js",
+    "revoke": "node scripts/revoke.js",
     "test": "node --test test/*.test.js"
   },
   "license": "MIT",

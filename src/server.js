@@ -4,8 +4,10 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { createAuth, fakeIdentity, googleIdentity } from "./auth.js";
+import { readCredentials } from "./credentials.js";
 import { createMcpServer } from "./mcp.js";
 import { createMemoryStore, createSheetsStore } from "./store.js";
+import { createAuthStateFromEnv } from "./authStateFromEnv.js";
 
 const env = process.env;
 
@@ -18,21 +20,17 @@ function required(name) {
 }
 
 // ---------- Storage ----------
-function readCredentials() {
-  const raw = env.GOOGLE_SERVICE_ACCOUNT_JSON;
-  if (!raw) return undefined;
-  const json = raw.trim().startsWith("{") ? raw : Buffer.from(raw, "base64").toString("utf8");
-  return JSON.parse(json);
-}
-
 const store =
   env.STORE === "memory"
     ? createMemoryStore()
     : createSheetsStore({
         spreadsheetId: required("SPREADSHEET_ID"),
         tab: env.SHEET_TAB || "Schedule",
-        credentials: readCredentials(),
+        credentials: readCredentials(env),
       });
+
+// Used codes and revoked logins: a hidden tab in the same spreadsheet (see authState.js).
+const { kind: authStateKind, store: authState } = createAuthStateFromEnv(env);
 
 // ---------- Auth ----------
 const publicUrl = new URL(required("PUBLIC_URL"));
@@ -53,6 +51,7 @@ const { provider, googleCallback, mcpUrl } = createAuth({
   publicUrl,
   allowedEmails: required("ALLOWED_EMAILS").split(/[,;]/), // ";" also accepted (handy with gcloud flags)
   identity,
+  state: authState,
 });
 
 const config = {
@@ -110,4 +109,4 @@ app.post("/mcp", requireAuth, express.json({ limit: "1mb" }), async (req, res) =
 app.all("/mcp", (_req, res) => res.status(405).set("Allow", "POST").json({ error: "Method not allowed" }));
 
 const port = Number(env.PORT || 8080);
-app.listen(port, () => console.log(`studio-schedule-mcp listening on port ${port} (${publicUrl.href})`));
+app.listen(port, () => console.log(`studio-schedule-mcp listening on port ${port} (${publicUrl.href}, auth state: ${authStateKind})`));
